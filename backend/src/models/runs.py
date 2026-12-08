@@ -1,24 +1,53 @@
 from uuid import uuid4
 
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 
 SUMMARY = "id, dataset_id, parameters, state, attempts, created_at, finished_at, failure"
 
 
-def enqueue(conn, data, actor, key):
+def enqueue(conn, data, actor, key, fingerprint):
+    """Insert a run or collapse onto an existing equivalent one.
+
+    An explicit ``Idempotency-Key`` wins first so a reused key with a
+    different request still reports a conflict. Otherwise the content
+    fingerprint makes re-posting the same batch and parameters return the
+    existing run, including requests that carry no key at all. Returns
+    ``(run, created, reason)`` with reason in {"new", "key", "fingerprint"}.
+    """
     params = Jsonb(data.parameters.model_dump())
-    created = conn.execute(
-        f"""INSERT INTO runs(id,dataset_id,parameters,created_by,request_key)
-        VALUES (%s,%s,%s,%s,%s) ON CONFLICT(created_by,request_key) DO NOTHING RETURNING {SUMMARY}""",
-        (uuid4(), data.dataset_id, params, actor, key),
-    ).fetchone()
-    if created:
-        return created, True
-    existing = conn.execute(
-        f"SELECT {SUMMARY} FROM runs WHERE created_by=%s AND request_key=%s", (actor, key),
-    ).fetchone()
-    return existing, False
+    with conn.transaction():
+        if key is not None:
+            existing = conn.execute(
+                f"SELECT {SUMMARY} FROM runs WHERE created_by=%s AND request_key=%s FOR UPDATE",
+                (actor, key),
+            ).fetchone()
+            if existing is not None:
+                return existing, False, "key"
+        existing = conn.execute(
+            f"SELECT {SUMMARY} FROM runs WHERE fingerprint=%s FOR UPDATE", (fingerprint,),
+        ).fetchone()
+        if existing is not None:
+            return existing, False, "fingerprint"
+        try:
+            with conn.transaction():
+                run = conn.execute(
+                    f"""INSERT INTO runs(id,dataset_id,parameters,created_by,request_key,fingerprint)
+                    VALUES (%s,%s,%s,%s,%s,%s) RETURNING {SUMMARY}""",
+                    (uuid4(), data.dataset_id, params, actor, key, fingerprint),
+                ).fetchone()
+        except UniqueViolation:
+            # A concurrent submission won the unique index race; share its run.
+            existing = conn.execute(
+                f"SELECT {SUMMARY} FROM runs WHERE fingerprint=%s", (fingerprint,),
+            ).fetchone()
+            if existing is None and key is not None:
+                existing = conn.execute(
+                    f"SELECT {SUMMARY} FROM runs WHERE created_by=%s AND request_key=%s", (actor, key),
+                ).fetchone()
+            return existing, False, "fingerprint"
+        return run, True, "new"
 
 
 def retrieve(conn, run_id, lock=False):

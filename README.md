@@ -49,11 +49,22 @@ curl --fail http://127.0.0.1:18239/api/workflow
 
 1. 分析员在 08:30 从 `POST /api/auth/login` 获得令牌。
 2. 值班员通过 `GET /api/film-splices` 定位 `reel-F38-splices.csv`。自有批次通过 `POST /api/film-splices` 以名称和 JSON 行导入。CSV 文件通过 `POST /api/film-splices/csv?name=<文件名>` 上传，请求类型为 `text/csv`。
-3. 通过 `POST /api/runs` 提交 `dataset_id` 及可选 `parameters`。重复请求复用 `Idempotency-Key`。
+3. 通过 `POST /api/runs` 提交 `dataset_id` 及可选 `parameters`。重复请求复用 `Idempotency-Key`；不带键时，同内容同参数的批次也按内容指纹复用同一条运行，重试同一批不会新增当前结果。
 4. 运行从 `queued` 进入 `running`，最终保存 `succeeded` 或 `failed`。使用 `GET /api/runs/{id}` 获取结果。通过 `GET /api/runs/{id}/triage` 分页取得待复核项。
 5. 审核员检查 剪枝分类树 指标 `holdout_recall`。门槛为 ≥ 0.68，低质量输出只能拒绝。
 6. 审核员向 `PUT /api/runs/{id}/review` 写入 `approve` 或 `reject` 及说明。
 7. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。
+
+### 跨班次的稳定性保证
+
+同一批片段即便重新导出时打乱了行序、改了文件名或编号前缀，结果仍保持一致：
+
+- **按内容锚定的留出归属**：留出片段在每个标签类内按观测内容哈希每四条取一条，不依赖行位置或文件名。乱序、换名后同一片段仍在同一侧，`holdout_recall`、混淆矩阵与判路（`route`）不变。
+- **规范校验和与发布顺序**：批次校验和对每行内容单独哈希后再聚合，与行序、文件名无关；产物记录与 `review_ids` 一律按编号排序，发布清单和 `release.csv` 可逐字节比对。
+- **签发前后隔离**：未签发的重算采用新记录；已签发（含被拒绝）的运行结果冻结，仍按原运行编号经 `/review` 与 `/release` 查阅。
+- **待扫段不拆单**：去重以整段内容指纹为单位，过线前不会把同一段拆成多条运行，重试只会复用而不是压住或重复扫描。
+
+两版 180 条记录的完整对照在本机为毫秒级（远低于 2 秒预算）。回归测试位于 `backend/tests/`，在 `backend/` 下执行 `python3 -m pytest tests -q`。
 
 登录请求样例
 
@@ -63,7 +74,7 @@ curl --fail http://127.0.0.1:18239/api/auth/login \
   -d '{"username":"analyst","password":"Local-film-2026!"}'
 ```
 
-后续请求需提供 `Authorization: Bearer <access_token>`。读接口使用 `limit`、`offset` 分页。数据名称在同一工程内唯一，重复上传相同内容返回同一批次 ID。
+后续请求需提供 `Authorization: Bearer <access_token>`。读接口使用 `limit`、`offset` 分页。数据名称在同一工程内唯一；校验和只取决于观测内容，与行序和文件名无关，因此同一内容乱序或换名重传会得到相同校验和（名称仍受唯一约束，不同名称会作为独立批次保存，但计算结果一致）。
 
 ## 观测与算法
 

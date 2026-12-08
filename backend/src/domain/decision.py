@@ -11,5 +11,5 @@ def handoff(result):
     return {
         **RULE, "observed": value, "eligible": eligible,
         "action": RULE["success_action"] if eligible else RULE["fallback_action"],
-        "review_ids": [row["id"] for row in result["records"] if row["review"]],
+        "review_ids": sorted(row["id"] for row in result["records"] if row["review"]),
     }

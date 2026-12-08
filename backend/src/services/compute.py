@@ -4,6 +4,7 @@ import logging
 from src.database import pool
 from src.domain import algorithm, decision
 from src.domain.contract import Parameters
+from src.domain.stability import CHECKSUM_VERSION
 from src.models import audit, datasets, runs
 
 
@@ -24,7 +25,10 @@ def process_one():
         records = result["records"]
         if not records or any(set(record) != set(records[0]) for record in records):
             raise ValueError("Calculation returned inconsistent output rows.")
+        # Defence in depth: never persist position-dependent order into a release.
+        records.sort(key=lambda record: record["id"])
         report = {
+            "stability_version": CHECKSUM_VERSION,
             "dataset_sha256": dataset["checksum"],
             "observations": dataset["row_count"],
             "metrics": result["metrics"],
